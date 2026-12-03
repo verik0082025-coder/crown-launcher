@@ -50,44 +50,66 @@ object Updater {
 
     fun gameDir(ctx: Context): File {
         val base = ctx.getExternalFilesDir(null) ?: ctx.filesDir
-        return File(base, "crown").apply { mkdirs() }
+        return File(base, "crown").apply {
+            if (!exists()) mkdirs()
+        }
     }
 
     suspend fun update(
         ctx: Context,
-        onProgress: (Float, String) -> Unit
+        onProgress: (Float, String) -> Unit = { _, _ -> }
     ) = withContext(Dispatchers.IO) {
 
         val dir = gameDir(ctx)
-        val downloadDir = File(dir, ".downloads").apply { mkdirs() }
 
-        onProgress(0f, "Загрузка списка файлов...")
+        onProgress(0.02f, "Проверка списка игровых файлов...")
 
-        val manifestText = URL(HASH_URL).openConnection().apply {
-            connectTimeout = 30000
-            readTimeout = 60000
-        }.getInputStream().bufferedReader().use {
-            it.readText()
-        }
-
+        val manifestText = downloadManifest()
         val json = JSONArray(manifestText)
-        val expected = HashMap<String, CacheFile>()
+
+        val expected = LinkedHashMap<String, CacheFile>()
 
         for (i in 0 until json.length()) {
             val item = json.getJSONObject(i)
 
-            val path = (item.getString("path") + item.getString("name"))
-                .replace('\\', '/')
-                .trimStart('/')
+            val path = (
+                item.getString("path") + item.getString("name")
+            ).replace('\\', '/').trimStart('/')
 
-            if (path.contains("..")) {
-                throw IOException("Некорректный путь в hash.json: $path")
+            if (path.isBlank() ||
+                path.split('/').any { it == ".." }
+            ) {
+                throw IOException("Некорректный путь: $path")
             }
 
-            expected[path] = CacheFile(
-                path = path,
-                size = item.getLong("size")
-            )
+            val size = item.getLong("size")
+
+            if (size < 0) {
+                throw IOException("Некорректный размер: $path")
+            }
+
+            expected[path] = CacheFile(path, size)
+        }
+
+        if (expected.isEmpty()) {
+            throw IOException("Список игровых файлов пустой")
+        }
+
+        // БЫСТРАЯ ПРОВЕРКА:
+        // Если все файлы уже существуют и размеры совпадают,
+        // архивы повторно скачивать и распаковывать не нужно.
+
+        onProgress(0.05f, "Проверка установленного кэша...")
+
+        val missingBeforeDownload = findMissingFiles(dir, expected)
+
+        if (missingBeforeDownload.isEmpty()) {
+            onProgress(1f, "Кэш уже установлен. Игра готова!")
+            return@withContext
+        }
+
+        val downloadDir = File(dir, ".downloads").apply {
+            mkdirs()
         }
 
         val totalArchiveSize = archives.sumOf { it.size }
@@ -102,8 +124,9 @@ object Updater {
                 "Проверка архива ${index + 1} из ${archives.size}..."
             )
 
-            // Используем уже скачанный архив, если его размер правильный.
-            if (zipFile.exists() && zipFile.length() != archive.size) {
+            if (zipFile.exists() &&
+                zipFile.length() != archive.size
+            ) {
                 zipFile.delete()
             }
 
@@ -134,35 +157,68 @@ object Updater {
                 "Распаковка архива ${index + 1} из ${archives.size}..."
             )
 
-            // Уже исправные файлы пропускаются внутри extractArchive().
             extractArchive(zipFile, dir, expected)
         }
 
-        onProgress(0.96f, "Проверка всех файлов кэша...")
+        onProgress(0.96f, "Финальная проверка кэша...")
+
+        val missingAfterExtraction = findMissingFiles(dir, expected)
+
+        if (missingAfterExtraction.isNotEmpty()) {
+            throw IOException(
+                "Не удалось проверить ${missingAfterExtraction.size} файлов. " +
+                    "Первый файл: ${missingAfterExtraction.first()}"
+            )
+        }
+
+        downloadDir.deleteRecursively()
+
+        onProgress(1f, "Игра готова к запуску!")
+    }
+
+    private fun downloadManifest(): String {
+
+        val connection =
+            URL(HASH_URL).openConnection() as HttpURLConnection
+
+        connection.connectTimeout = 30000
+        connection.readTimeout = 60000
+        connection.instanceFollowRedirects = true
+
+        try {
+            val code = connection.responseCode
+
+            if (code !in 200..299) {
+                throw IOException("Ошибка списка файлов: HTTP $code")
+            }
+
+            return connection.inputStream.bufferedReader().use {
+                it.readText()
+            }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun findMissingFiles(
+        dir: File,
+        expected: Map<String, CacheFile>
+    ): List<String> {
 
         val missing = mutableListOf<String>()
 
         for (file in expected.values) {
             val target = File(dir, file.path)
 
-            if (!target.exists() || !target.isFile ||
+            if (!target.exists() ||
+                !target.isFile ||
                 target.length() != file.size
             ) {
                 missing.add(file.path)
             }
         }
 
-        if (missing.isNotEmpty()) {
-            throw IOException(
-                "Не удалось проверить ${missing.size} файлов. " +
-                    "Первый файл: ${missing.first()}"
-            )
-        }
-
-        // Удаляем архивы только после успешной проверки всего кэша.
-        downloadDir.deleteRecursively()
-
-        onProgress(1f, "Игра готова к запуску!")
+        return missing
     }
 
     private fun downloadArchive(
@@ -170,6 +226,7 @@ object Updater {
         destination: File,
         onProgress: (Long) -> Unit
     ) {
+
         val temp = File(
             destination.parentFile,
             destination.name + ".part"
@@ -188,7 +245,9 @@ object Updater {
             val code = connection.responseCode
 
             if (code !in 200..299) {
-                throw IOException("Ошибка загрузки архива: HTTP $code")
+                throw IOException(
+                    "Ошибка загрузки ${archive.name}: HTTP $code"
+                )
             }
 
             var received = 0L
@@ -215,8 +274,8 @@ object Updater {
 
             if (received != archive.size) {
                 throw IOException(
-                    "Размер ${archive.name} не совпадает. " +
-                        "Получено: $received из ${archive.size}"
+                    "Неверный размер ${archive.name}: " +
+                        "$received из ${archive.size}"
                 )
             }
 
@@ -257,6 +316,12 @@ object Updater {
                         .removePrefix("./")
                         .trimStart('/')
 
+                    if (entryPath.split('/').any { it == ".." }) {
+                        throw IOException(
+                            "Недопустимый путь в архиве: $entryPath"
+                        )
+                    }
+
                     val possiblePaths = listOf(
                         entryPath,
                         "files/$entryPath"
@@ -269,7 +334,6 @@ object Updater {
 
                         val target = File(destination, cacheFile.path)
 
-                        // Пропускаем уже существующий исправный по размеру файл.
                         if (target.exists() &&
                             target.isFile &&
                             target.length() == cacheFile.size
@@ -285,7 +349,7 @@ object Updater {
 
                         if (!canonicalTarget.startsWith(canonicalRoot)) {
                             throw IOException(
-                                "Недопустимый путь в архиве"
+                                "Недопустимый путь: ${cacheFile.path}"
                             )
                         }
 
@@ -299,14 +363,12 @@ object Updater {
                         temp.delete()
 
                         try {
-
                             FileOutputStream(temp).use { output ->
 
                                 val buffer = ByteArray(64 * 1024)
                                 var written = 0L
 
                                 while (true) {
-
                                     val count = zip.read(buffer)
 
                                     if (count < 0) break
@@ -315,8 +377,7 @@ object Updater {
 
                                     if (written > cacheFile.size) {
                                         throw IOException(
-                                            "Неверный размер файла: " +
-                                                cacheFile.path
+                                            "Неверный размер: ${cacheFile.path}"
                                         )
                                     }
 
