@@ -66,13 +66,16 @@ object Updater {
         val manifestText = URL(HASH_URL).openConnection().apply {
             connectTimeout = 30000
             readTimeout = 60000
-        }.getInputStream().bufferedReader().use { it.readText() }
+        }.getInputStream().bufferedReader().use {
+            it.readText()
+        }
 
         val json = JSONArray(manifestText)
         val expected = HashMap<String, CacheFile>()
 
         for (i in 0 until json.length()) {
             val item = json.getJSONObject(i)
+
             val path = (item.getString("path") + item.getString("name"))
                 .replace('\\', '/')
                 .trimStart('/')
@@ -81,28 +84,47 @@ object Updater {
                 throw IOException("Некорректный путь в hash.json: $path")
             }
 
-            expected[path] = CacheFile(path, item.getLong("size"))
+            expected[path] = CacheFile(
+                path = path,
+                size = item.getLong("size")
+            )
         }
 
         val totalArchiveSize = archives.sumOf { it.size }
         var downloaded = 0L
 
         for ((index, archive) in archives.withIndex()) {
+
             val zipFile = File(downloadDir, archive.name)
 
             onProgress(
                 downloaded.toFloat() / totalArchiveSize * 0.75f,
-                "Скачивание архива ${index + 1} из ${archives.size}..."
+                "Проверка архива ${index + 1} из ${archives.size}..."
             )
 
-            downloadArchive(archive, zipFile) { current ->
-                val progress =
-                    (downloaded + current).toFloat() / totalArchiveSize * 0.75f
+            // Используем уже скачанный архив, если его размер правильный.
+            if (zipFile.exists() && zipFile.length() != archive.size) {
+                zipFile.delete()
+            }
+
+            if (!zipFile.exists()) {
 
                 onProgress(
-                    progress,
+                    downloaded.toFloat() / totalArchiveSize * 0.75f,
                     "Скачивание архива ${index + 1} из ${archives.size}..."
                 )
+
+                downloadArchive(archive, zipFile) { current ->
+
+                    val progress =
+                        (downloaded + current).toFloat() /
+                            totalArchiveSize * 0.75f
+
+                    onProgress(
+                        progress,
+                        "Скачивание архива ${index + 1} из ${archives.size}..."
+                    )
+                }
             }
 
             downloaded += archive.size
@@ -112,29 +134,32 @@ object Updater {
                 "Распаковка архива ${index + 1} из ${archives.size}..."
             )
 
+            // Уже исправные файлы пропускаются внутри extractArchive().
             extractArchive(zipFile, dir, expected)
-
-            zipFile.delete()
         }
 
-        onProgress(0.96f, "Проверка файлов кэша...")
+        onProgress(0.96f, "Проверка всех файлов кэша...")
 
-        var missing = 0
+        val missing = mutableListOf<String>()
 
         for (file in expected.values) {
             val target = File(dir, file.path)
 
-            if (!target.exists() || target.length() != file.size) {
-                missing++
+            if (!target.exists() || !target.isFile ||
+                target.length() != file.size
+            ) {
+                missing.add(file.path)
             }
         }
 
-        if (missing > 0) {
+        if (missing.isNotEmpty()) {
             throw IOException(
-                "Не удалось проверить $missing файлов. Проверьте архивы."
+                "Не удалось проверить ${missing.size} файлов. " +
+                    "Первый файл: ${missing.first()}"
             )
         }
 
+        // Удаляем архивы только после успешной проверки всего кэша.
         downloadDir.deleteRecursively()
 
         onProgress(1f, "Игра готова к запуску!")
@@ -145,12 +170,18 @@ object Updater {
         destination: File,
         onProgress: (Long) -> Unit
     ) {
-        val temp = File(destination.parentFile, destination.name + ".part")
+        val temp = File(
+            destination.parentFile,
+            destination.name + ".part"
+        )
+
         temp.delete()
 
-        val connection = URL(archive.url).openConnection() as HttpURLConnection
+        val connection =
+            URL(archive.url).openConnection() as HttpURLConnection
+
         connection.connectTimeout = 30000
-        connection.readTimeout = 60000
+        connection.readTimeout = 120000
         connection.instanceFollowRedirects = true
 
         try {
@@ -164,14 +195,17 @@ object Updater {
 
             connection.inputStream.use { input ->
                 FileOutputStream(temp).use { output ->
+
                     val buffer = ByteArray(64 * 1024)
 
                     while (true) {
                         val count = input.read(buffer)
+
                         if (count < 0) break
 
                         output.write(buffer, 0, count)
                         received += count
+
                         onProgress(received)
                     }
 
@@ -181,14 +215,17 @@ object Updater {
 
             if (received != archive.size) {
                 throw IOException(
-                    "Размер ${archive.name} не совпадает. Получено: $received"
+                    "Размер ${archive.name} не совпадает. " +
+                        "Получено: $received из ${archive.size}"
                 )
             }
 
             destination.delete()
 
             if (!temp.renameTo(destination)) {
-                throw IOException("Не удалось сохранить ${archive.name}")
+                throw IOException(
+                    "Не удалось сохранить ${archive.name}"
+                )
             }
 
         } catch (e: Exception) {
@@ -204,14 +241,17 @@ object Updater {
         destination: File,
         expected: Map<String, CacheFile>
     ) {
+
         ZipInputStream(
             BufferedInputStream(FileInputStream(zipFile))
         ).use { zip ->
 
             while (true) {
+
                 val entry = zip.nextEntry ?: break
 
                 if (!entry.isDirectory) {
+
                     val entryPath = entry.name
                         .replace('\\', '/')
                         .removePrefix("./")
@@ -226,21 +266,27 @@ object Updater {
                         .firstNotNullOfOrNull { expected[it] }
 
                     if (cacheFile != null) {
+
                         val target = File(destination, cacheFile.path)
 
+                        // Пропускаем уже существующий исправный по размеру файл.
                         if (target.exists() &&
+                            target.isFile &&
                             target.length() == cacheFile.size
                         ) {
                             zip.closeEntry()
                             continue
                         }
 
-                        val canonicalRoot = destination.canonicalPath +
-                            File.separator
+                        val canonicalRoot =
+                            destination.canonicalPath + File.separator
+
                         val canonicalTarget = target.canonicalPath
 
                         if (!canonicalTarget.startsWith(canonicalRoot)) {
-                            throw IOException("Недопустимый путь в архиве")
+                            throw IOException(
+                                "Недопустимый путь в архиве"
+                            )
                         }
 
                         target.parentFile?.mkdirs()
@@ -253,19 +299,24 @@ object Updater {
                         temp.delete()
 
                         try {
+
                             FileOutputStream(temp).use { output ->
+
                                 val buffer = ByteArray(64 * 1024)
                                 var written = 0L
 
                                 while (true) {
+
                                     val count = zip.read(buffer)
+
                                     if (count < 0) break
 
                                     written += count
 
                                     if (written > cacheFile.size) {
                                         throw IOException(
-                                            "Неверный размер файла: ${cacheFile.path}"
+                                            "Неверный размер файла: " +
+                                                cacheFile.path
                                         )
                                     }
 
