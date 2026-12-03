@@ -1,54 +1,303 @@
+
 package ru.crown.launcher
 
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
+import org.json.JSONArray
+import java.io.BufferedInputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.zip.ZipInputStream
 
-/**
- * Формат манифеста (JSON), который отдаёт ваш сервер:
- * {"version":"1.0","files":[{"name":"cache/data.pak","url":"https://.../data.pak","size":12345}]}
- */
 object Updater {
-    // TODO: подставьте свой адрес
-    const val MANIFEST_URL = "https://example.com/crown/manifest.json"
 
-    fun gameDir(ctx: Context): File =
-        File(ctx.getExternalFilesDir(null), "crown").apply { mkdirs() }
+    private const val HASH_URL =
+        "https://raw.githubusercontent.com/verik0082025-coder/crown-launcher/main/hash.json"
 
-    suspend fun update(ctx: Context, onProgress: (Float, String) -> Unit) = withContext(Dispatchers.IO) {
-        onProgress(0f, "Проверка обновлений…")
-        val json = JSONObject(URL(MANIFEST_URL).readText())
-        val files = json.getJSONArray("files")
+    private data class Archive(
+        val url: String,
+        val size: Long,
+        val name: String
+    )
+
+    private data class CacheFile(
+        val path: String,
+        val size: Long
+    )
+
+    private val archives = listOf(
+        Archive(
+            "https://github.com/verik0082025-coder/crown-launcher/releases/download/v1.0/cache_part1.zip.zip",
+            1498970993L,
+            "cache_part1.zip"
+        ),
+        Archive(
+            "https://github.com/verik0082025-coder/crown-launcher/releases/download/v1.0/cache_part2.zip.zip",
+            1258084789L,
+            "cache_part2.zip"
+        ),
+        Archive(
+            "https://github.com/verik0082025-coder/crown-launcher/releases/download/v1.0/cache_part3.zip.zip",
+            283608976L,
+            "cache_part3.zip"
+        )
+    )
+
+    fun gameDir(ctx: Context): File {
+        val base = ctx.getExternalFilesDir(null) ?: ctx.filesDir
+        return File(base, "crown").apply { mkdirs() }
+    }
+
+    suspend fun update(
+        ctx: Context,
+        onProgress: (Float, String) -> Unit
+    ) = withContext(Dispatchers.IO) {
+
         val dir = gameDir(ctx)
+        val downloadDir = File(dir, ".downloads").apply { mkdirs() }
 
-        val todo = (0 until files.length()).map { files.getJSONObject(it) }.filter {
-            val f = File(dir, it.getString("name"))
-            !f.exists() || f.length() != it.getLong("size")
+        onProgress(0f, "Загрузка списка файлов...")
+
+        val manifestText = URL(HASH_URL).openConnection().apply {
+            connectTimeout = 30000
+            readTimeout = 60000
+        }.getInputStream().bufferedReader().use { it.readText() }
+
+        val json = JSONArray(manifestText)
+        val expected = HashMap<String, CacheFile>()
+
+        for (i in 0 until json.length()) {
+            val item = json.getJSONObject(i)
+            val path = (item.getString("path") + item.getString("name"))
+                .replace('\\', '/')
+                .trimStart('/')
+
+            if (path.contains("..")) {
+                throw IOException("Некорректный путь в hash.json: $path")
+            }
+
+            expected[path] = CacheFile(path, item.getLong("size"))
         }
-        val total = todo.sumOf { it.getLong("size") }.coerceAtLeast(1)
-        var done = 0L
 
-        for (item in todo) {
-            val target = File(dir, item.getString("name")).apply { parentFile?.mkdirs() }
-            onProgress(done.toFloat() / total, "Загрузка: ${item.getString("name")}")
-            val conn = URL(item.getString("url")).openConnection() as HttpURLConnection
-            conn.inputStream.use { input ->
-                target.outputStream().use { out ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        done += n
-                        onProgress(done.toFloat() / total, "Загрузка: ${item.getString("name")}")
-                    }
-                }
+        val totalArchiveSize = archives.sumOf { it.size }
+        var downloaded = 0L
+
+        for ((index, archive) in archives.withIndex()) {
+            val zipFile = File(downloadDir, archive.name)
+
+            onProgress(
+                downloaded.toFloat() / totalArchiveSize * 0.75f,
+                "Скачивание архива ${index + 1} из ${archives.size}..."
+            )
+
+            downloadArchive(archive, zipFile) { current ->
+                val progress =
+                    (downloaded + current).toFloat() / totalArchiveSize * 0.75f
+
+                onProgress(
+                    progress,
+                    "Скачивание архива ${index + 1} из ${archives.size}..."
+                )
+            }
+
+            downloaded += archive.size
+
+            onProgress(
+                0.75f + (index.toFloat() / archives.size) * 0.20f,
+                "Распаковка архива ${index + 1} из ${archives.size}..."
+            )
+
+            extractArchive(zipFile, dir, expected)
+
+            zipFile.delete()
+        }
+
+        onProgress(0.96f, "Проверка файлов кэша...")
+
+        var missing = 0
+
+        for (file in expected.values) {
+            val target = File(dir, file.path)
+
+            if (!target.exists() || target.length() != file.size) {
+                missing++
             }
         }
-        onProgress(1f, "Игра готова к запуску")
+
+        if (missing > 0) {
+            throw IOException(
+                "Не удалось проверить $missing файлов. Проверьте архивы."
+            )
+        }
+
+        downloadDir.deleteRecursively()
+
+        onProgress(1f, "Игра готова к запуску!")
+    }
+
+    private fun downloadArchive(
+        archive: Archive,
+        destination: File,
+        onProgress: (Long) -> Unit
+    ) {
+        val temp = File(destination.parentFile, destination.name + ".part")
+        temp.delete()
+
+        val connection = URL(archive.url).openConnection() as HttpURLConnection
+        connection.connectTimeout = 30000
+        connection.readTimeout = 60000
+        connection.instanceFollowRedirects = true
+
+        try {
+            val code = connection.responseCode
+
+            if (code !in 200..299) {
+                throw IOException("Ошибка загрузки архива: HTTP $code")
+            }
+
+            var received = 0L
+
+            connection.inputStream.use { input ->
+                FileOutputStream(temp).use { output ->
+                    val buffer = ByteArray(64 * 1024)
+
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+
+                        output.write(buffer, 0, count)
+                        received += count
+                        onProgress(received)
+                    }
+
+                    output.fd.sync()
+                }
+            }
+
+            if (received != archive.size) {
+                throw IOException(
+                    "Размер ${archive.name} не совпадает. Получено: $received"
+                )
+            }
+
+            destination.delete()
+
+            if (!temp.renameTo(destination)) {
+                throw IOException("Не удалось сохранить ${archive.name}")
+            }
+
+        } catch (e: Exception) {
+            temp.delete()
+            throw e
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun extractArchive(
+        zipFile: File,
+        destination: File,
+        expected: Map<String, CacheFile>
+    ) {
+        ZipInputStream(
+            BufferedInputStream(FileInputStream(zipFile))
+        ).use { zip ->
+
+            while (true) {
+                val entry = zip.nextEntry ?: break
+
+                if (!entry.isDirectory) {
+                    val entryPath = entry.name
+                        .replace('\\', '/')
+                        .removePrefix("./")
+                        .trimStart('/')
+
+                    val possiblePaths = listOf(
+                        entryPath,
+                        "files/$entryPath"
+                    )
+
+                    val cacheFile = possiblePaths
+                        .firstNotNullOfOrNull { expected[it] }
+
+                    if (cacheFile != null) {
+                        val target = File(destination, cacheFile.path)
+
+                        if (target.exists() &&
+                            target.length() == cacheFile.size
+                        ) {
+                            zip.closeEntry()
+                            continue
+                        }
+
+                        val canonicalRoot = destination.canonicalPath +
+                            File.separator
+                        val canonicalTarget = target.canonicalPath
+
+                        if (!canonicalTarget.startsWith(canonicalRoot)) {
+                            throw IOException("Недопустимый путь в архиве")
+                        }
+
+                        target.parentFile?.mkdirs()
+
+                        val temp = File(
+                            target.parentFile,
+                            target.name + ".part"
+                        )
+
+                        temp.delete()
+
+                        try {
+                            FileOutputStream(temp).use { output ->
+                                val buffer = ByteArray(64 * 1024)
+                                var written = 0L
+
+                                while (true) {
+                                    val count = zip.read(buffer)
+                                    if (count < 0) break
+
+                                    written += count
+
+                                    if (written > cacheFile.size) {
+                                        throw IOException(
+                                            "Неверный размер файла: ${cacheFile.path}"
+                                        )
+                                    }
+
+                                    output.write(buffer, 0, count)
+                                }
+
+                                output.fd.sync()
+
+                                if (written != cacheFile.size) {
+                                    throw IOException(
+                                        "Неполный файл: ${cacheFile.path}"
+                                    )
+                                }
+                            }
+
+                            target.delete()
+
+                            if (!temp.renameTo(target)) {
+                                throw IOException(
+                                    "Не удалось сохранить ${cacheFile.path}"
+                                )
+                            }
+
+                        } catch (e: Exception) {
+                            temp.delete()
+                            throw e
+                        }
+                    }
+                }
+
+                zip.closeEntry()
+            }
+        }
     }
 }
