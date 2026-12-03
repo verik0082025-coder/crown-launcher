@@ -15,13 +15,6 @@
     },
     {
         "date": 16,
-        "hash": "925972067",
-        "name": "launcher.apk",
-        "path": "files/",
-        "size": 100830298
-    },
-    {
-        "date": 16,
         "hash": "1699404006",
         "name": "streams.bpc",
         "path": "files/audio/audiostream/",
