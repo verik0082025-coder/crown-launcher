@@ -1,3 +1,4 @@
+
 name: Build APK
 on:
   workflow_dispatch:
@@ -17,6 +18,8 @@ jobs:
       - name: Unpack and build
         run: |
           unzip -q crown-launcher.zip
+          mkdir -p crown-launcher/app/src/main/java/ru/crown/launcher
+          cp app/src/main/java/ru/crown/launcher/Updater.kt crown-launcher/app/src/main/java/ru/crown/launcher/Updater.kt
           cd crown-launcher
           gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
